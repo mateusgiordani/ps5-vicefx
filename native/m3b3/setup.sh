@@ -150,13 +150,17 @@ echo "#define G6_FSR4_F2 ${G6_FSR4_F2:-0}" >> /tmp/g6_build_config.h
 echo "#define G6_FSR4_F4 ${G6_FSR4_F4:-0}" >> /tmp/g6_build_config.h
 echo "#define G6_FSR4_FG $G6_FSR4_FG" >> /tmp/g6_build_config.h  # F4i: MOTION x2 beside FSR4 (above)
 echo "#define G6_FSR4_LSFG $G6_FSR4_LSFG" >> /tmp/g6_build_config.h  # F4t: LSFG beside FSR4 (above)
+G6_HELIXSR_BYOF=${G6_HELIXSR_BYOF:-0}
+G6_HELIXSR_BYOF_ONLY=${G6_HELIXSR_BYOF_ONLY:-0}
+echo "#define G6_HELIXSR_BYOF $G6_HELIXSR_BYOF" >> /tmp/g6_build_config.h
+echo "#define G6_HELIXSR_BYOF_ONLY $G6_HELIXSR_BYOF_ONLY" >> /tmp/g6_build_config.h
 if [ "${G6_FSR4_F4:-0}" = 1 ]; then
   if [ "${G6_FSR4_F1:-0}" = 1 ] || [ "$G6_MVVIEW" != 1 ] || [ "$G6_MVFG" != 1 ]; then
     echo "setup.sh: G6_FSR4_F4=1 is the full module (G6_MVFG=1, the inline loop), without G6_FSR4_F1" >&2
     exit 1
   fi
-  if [ ! -f "$M3/fsr4/fsr4_f4_data.h" ]; then
-    echo "setup.sh: G6_FSR4_F4=1 needs $M3/fsr4/fsr4_f4_data.h (python3 -I fsr4/gen_f4_h.py)" >&2
+  if [ "$G6_HELIXSR_BYOF_ONLY" != 1 ] && [ ! -f "$M3/fsr4/fsr4_f4_data.h" ]; then
+    echo "setup.sh: G6_FSR4_F4=1 needs $M3/fsr4/fsr4_f4_data.h (or build with G6_HELIXSR_BYOF=1 G6_HELIXSR_BYOF_ONLY=1)" >&2
     exit 1
   fi
   cp "$M3/fsr4/fsr4_f4.inc" /tmp/fsr4_f4.inc
@@ -172,7 +176,15 @@ if [ "${G6_FSR4_F4:-0}" = 1 ]; then
   cp "$M3/gfxset_rows.h" /tmp/gfxset_rows.h  # ... its 108 rows (native/tools/gen_gfxset.py)
   cp "$M3/fsr4/rstat_pm4.h" /tmp/rstat_pm4.h  # ... the frame's chain walk (host-tested)
   cp "$M3/fsr4/rstat_gpu.h" /tmp/rstat_gpu.h  # ... GPU TIME from the timestamps, the status keys (host-tested)
-  cp "$M3/fsr4/fsr4_f4_data.h" /tmp/fsr4_f4_data.h
+  if [ "$G6_HELIXSR_BYOF_ONLY" = 1 ]; then
+    cp "$M3/fsr4/fsr4_byof_stub.h" /tmp/fsr4_byof_stub.h
+  else
+    cp "$M3/fsr4/fsr4_f4_data.h" /tmp/fsr4_f4_data.h
+  fi
+  if [ "$G6_HELIXSR_BYOF" = 1 ]; then
+    cp "$M3/fsr4/hx_bundle.h" /tmp/hx_bundle.h
+    cp "$M3/fsr4/helixsr_byof.inc" /tmp/helixsr_byof.inc
+  fi
   if [ "$G6_FSR4_LSFG" = 1 ]; then
     cp "$M3/fsr4/fsr4_f4t.inc" /tmp/fsr4_f4t.inc  # F4t: LSFG beside FSR4, after fsr4_f4s.inc
     cp "$M3/fsr4/f4t_pick.h" /tmp/f4t_pick.h  # ... its rules (host-tested)

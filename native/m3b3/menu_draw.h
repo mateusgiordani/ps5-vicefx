@@ -231,6 +231,7 @@ enum
     UPS_FSR4, /* FSR4 fork, F4: GAME TAA's machinery + the student chain over its output (/data/ps5-fg-upscaler-fsr4,
                * fsr4/fsr4_f4.inc); a press reaches it only in a G6_FSR4_F4 build */
     UPS_FSR4FULL, /* F4c: the same with the teacher chain, FSR4-Lite FP16 (/data/ps5-fg-upscaler-fsr4full) */
+    UPS_HELIXSR,  /* BYOF HelixSR Model E (/data/ps5-fg-upscaler-helixsr, loads .hxbin from /data/helixsr) */
     UPS_PSSR, /* PSSR, kept on a PS5 Pro (/data/ps5-fg-keep-pssr): shown only */
     UPS_COUNT
 };
@@ -240,16 +241,23 @@ enum
 #ifndef G6_FSR4_LSFG
 #define G6_FSR4_LSFG 0 /* F4t: LSFG beside FSR4 - the owner's console only (setup.sh) */
 #endif
-#define MD_UPS_PICK (G6_FSR4_F4 ? 4 : 2)
+#ifndef G6_HELIXSR_BYOF
+#define G6_HELIXSR_BYOF 0 /* Bring-Your-Own-File HelixSR Model E (.hxbin in /data/helixsr) */
+#endif
+#ifndef G6_HELIXSR_BYOF_ONLY
+#define G6_HELIXSR_BYOF_ONLY 0 /* Clean BYOF build without embedded FSR4 chains */
+#endif
+#define MD_UPS_PICK (G6_FSR4_F4 ? (G6_HELIXSR_BYOF ? 5 : 4) : 2)
 /* the names shown (2026-12-05, the owner's): FSR4-SOLIZ is the student, FSR4 the teacher (2026-12-04: FSR4-SOLIZ
  * LITE / FSR 4.1.2; up to F4h they read FSR4 / FSR4 FULL). Display only: the switches (upscaler-fsr4,
  * upscaler-fsr4full), the status file's ups= values and the logs' chain names (S3_*, P5h_*) and wording are unchanged */
-static const char *const MD_UPS_NAMES[UPS_COUNT] = {"OFF", "GAME TAA", "FSR4-SOLIZ", "FSR4", "PSSR"};
+static const char *const MD_UPS_NAMES[UPS_COUNT] = {"OFF", "GAME TAA", "FSR4-SOLIZ", "FSR4", "HELIXSR E", "PSSR"};
 static const char *const MD_UPS_HELP[UPS_COUNT] = {
     "The game’s upscaler as shipped, nothing changed in it.\nEach launch starts here unless Keep after restart is ON.",
     "The game’s own TAA upscales from the render resolution\nbelow, until the game closes. OFF: native at once.",
     "FSR4-SOLIZ (the small network) over GAME TAA, for\nthe size pairs it has. Any other: GAME TAA shows.",
     "FSR4 (the full network, FP16): more GPU time. Same\npairs as FSR4-SOLIZ. Any other: GAME TAA shows.",
+    "DLSS Model E via HelixSR (BYOF). Loads user bundles\nfrom /data/helixsr/*.hxbin. Missing pair: GAME TAA.",
     "PSSR, kept on this PS5 Pro (/data/ps5-fg-keep-pssr).\nShown only: it cannot be changed here."};
 /* a Pro's Upscaler row (IT_TAAMODE shown as "Upscaler"): PSSR 35% or GAME TAA, changed at the next launch */
 static const char *const MD_UPS_PRO_NEXT_HELP[2] = {
@@ -372,8 +380,8 @@ static const md_item MD_IT[IT_COUNT] = {
      "Test: the jitter’s sign given to both FSR4 upscalers.\nBOTH FLIPPED is the default. GAME: the game’s. At once."},
     {"☀", "FSR4 exposure", 4, {"SMOOTH", "STEP", "F7C", "HOLD"},
      "SMOOTH: follows the scene, held when steady. STEP: resets\nat each stop. F7C: as up to F7c. HOLD: test. At once."},
-    {"⚡", "Game TAA under FSR4", 2, {"RUN", "SKIP"},
-     "Test. SKIP: the game’s TAA is not computed under FSR4.\nAlpha stays old; TAA ghosts briefly after. At once."},
+    {"⚡", "Game TAA", 2, {"RUN", "SKIP"},
+     "RUN keeps native TAA before FSR4 or HelixSR. SKIP\nomits TAA when a neural upscaler is active. At once."},
     {"▦", "Launch upscale", 2, {"OFF", "TO 1440P"},
      "TO 1440P: 1260P / 1188P / 1116P render into a 1440p\noutput, so FSR4 can run. At the next launch."},
     /* F4i; F5: ON X3; F5d: ON X4; help: MD_F4FG_HELP / MD_F5_X3_HELP / MD_F5_X4_HELP (md_page_set) */
@@ -866,6 +874,11 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
                 it.greyed = true, it.help = s.pro && s.v[IT_UPSCALER] == UPS_PSSR ? MD_RENDER_PSSR_PRO_HELP : MD_RENDER_OFF_HELP;
             else if (s.render_help)
                 it.help = s.render_help;
+        }
+        else if (id == IT_F4TAA)
+        {
+            const int up = s.v[IT_UPSCALER];
+            it.greyed = !(up == UPS_FSR4 || up == UPS_FSR4FULL || up == UPS_HELIXSR);
         }
         else if (id == IT_UPSCALER) /* the ones past MD_UPS_PICK: shown only */
         {
@@ -3468,9 +3481,9 @@ static int mb_size(char *b, size_t n, unsigned w, unsigned h)
 /* fg_status.hpp format_ups: "FSR4-SOLIZ 1080p → 1440p", "TAA 1440p", "OFF", + " (APPLYING)" / " (NOT APPLIED)" */
 static bool mb_ups(char *b, size_t n, const md_stats_view &v)
 {
-    static const char *const names[4] = {"OFF", "TAA", "FSR4-SOLIZ", "FSR4"};
+    static const char *const names[5] = {"OFF", "TAA", "FSR4-SOLIZ", "FSR4", "HELIXSR E"};
     b[0] = 0;
-    const char *name = v.ups >= 0 && v.ups < 4 ? names[v.ups] : nullptr;
+    const char *name = v.ups >= 0 && v.ups < 5 ? names[v.ups] : nullptr;
     const bool have_in = v.rin_w && v.rin_h, have_out = v.rout_w && v.rout_h;
     if (!name && !have_in && !have_out)
         return false;

@@ -109,7 +109,11 @@
 #define F4_MAX_WORDS 16384u
 #define F4_HEAD 25u /* a timestamp (8) + the opening barrier (17) */
 #define F4_TAIL 8u  /* a timestamp */
+#if G6_HELIXSR_BYOF
+#define F4_KMAX 24 /* HelixSR Model E needs up to 20 pipelines (up to 24 supported) */
+#else
 #define F4_KMAX 14 /* a chain's kernels at the most: the student has 13, the teacher 14 (pre, 12 passes, post) */
+#endif
 #define F4_NPIPE (F4_KMAX + 3) /* + the exposure kernel (F4f) + the RCAS kernel (F4l) + the history's rescale (2b) */
 #define F4_PIPE_EXP F4_KMAX
 #define F4_PIPE_RCAS (F4_KMAX + 1) /* F4l: FSR4's own sharpening + F4u's colour grade: the last dispatch while either row is on */
@@ -165,7 +169,21 @@ struct f4_variant
     int nk;
     f4_kern k[F4_KMAX];
 };
+#if G6_HELIXSR_BYOF_ONLY
+#include "fsr4_byof_stub.h"
+#define F4_NVAR 4
+static f4_variant f4_var_tab[F4_NVAR] = {};
+#elif G6_HELIXSR_BYOF
+#define f4_var_tab f4_fsr4_var_tab
 #include "fsr4_f4_data.h"
+#undef f4_var_tab
+static constexpr int F4_FSR4_NVAR = F4_NVAR;
+#undef F4_NVAR
+#define F4_NVAR (F4_FSR4_NVAR + 4)
+static f4_variant f4_var_tab[F4_NVAR] = {};
+#else
+#include "fsr4_f4_data.h"
+#endif
 static_assert(F4_MAXK <= F4_KMAX, "fsr4_f4_data.h: a chain with more kernels than F4_KMAX");
 /* F4g: the student (FSR4) was trained for 1.333x-2.0x; a chain of it above 2.0x (720p into 4K, 3.0x) or at 1.0x (F4m,
  * native AA) runs, outside that range - the logs and the menu's pairs line say so. FSR4 FULL is FSR4's own model: 3.0x is its Ultra Performance,
@@ -197,6 +215,9 @@ struct f4_slot
     uint32_t words;
     int var;
     uint32_t build;
+#if G6_HELIXSR_BYOF
+    uint32_t hx_phase;
+#endif
     void *ubo; /* this block's own 112-byte UBO, mapped */
     bool rcas; /* F4l: the block ends with the RCAS dispatch (F4u: RCAS and / or the colour grade) */
     /* F4e, the render thread's own (the worker never touches them): the block it last inserted from this slot (0:
@@ -801,6 +822,9 @@ static void f4_apply_before(uint64_t b)
     }
     g_f4_up0 = (uint64_t)(uintptr_t)((const agc_cb_head *)(uintptr_t)g_f4_cb)->up;
 }
+#if G6_HELIXSR_BYOF
+static void hx_byof_patch_ubo(uint8_t *u, uint32_t phase, float jx, float jy, float px, float py, bool reset);
+#endif
 /* after the game's upscaler recorded its commands. inputs_ok: mv_apply_hook read this call's descriptors;
  * cut: the game's own history reset, a field-of-view jump or a resize */
 static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
@@ -990,7 +1014,17 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
         const uint64_t gap = call - g_f4_last_call;
         const bool bridge = !cut && g_f4_last_call != 0u && gap >= 2u && gap <= F4_GAP_BRIDGE &&
                             !__atomic_load_n(&g_f4_gapreset, __ATOMIC_ACQUIRE);
+#if G6_HELIXSR_BYOF
+        static uint64_t hx_previous_seq = 0;
+        static uint32_t hx_previous_build = 0;
+        static float hx_x = 0.0f, hx_y = 0.0f;
+        const bool helix = f4_var_tab[var].family == 2;
+        const bool reset = cut || (helix ? (gap != 1u || use != hx_previous_seq + 1u ||
+                                            hx_previous_build != s->build || s->hx_phase == 0u)
+                                         : (gap != 1u && !bridge));
+#else
         const bool reset = cut || (gap != 1u && !bridge);
+#endif
         const uint32_t jb[2] = {ul_ld32(b, 0xf8), ul_ld32(b, 0xfc)};
         float jx, jy;
         memcpy(&jx, &jb[0], 4);
@@ -1010,84 +1044,86 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
             if (g_f4_jopen == 2)
                 g_f4_jpend.ubo[0] = jb2[0], g_f4_jpend.ubo[1] = jb2[1];
         }
-        const float OW = (float)K.ow, OH = (float)K.oh, LW = (float)K.lw, LH = (float)K.lh;
-        const float sx = OW / LW, sy = OH / LH;
-        const float mk = (float)f4r_mvk_now() / 1000.0f; /* F4r P3: 1 unless the test asks (x 1.0f: the same bits) */
-        const float u16[16] = {1.0f / OW, 1.0f / OH, sx, sy, 1.0f / sx, 1.0f / sy, jxu, jyu,
-                               (1.0f / LW) * mk, (1.0f / LH) * mk, OW, OH, LW, LH, 0.0f, 0.0f};
         uint8_t *const u = (uint8_t *)s->ubo;
-        /* F4e: did the GPU raise the reset of the block that used this UBO before (f4_exp.comp writes word 18)?
-         * Only when that block has run to its end - the marker, written by the last packet of a block, is at it or
-         * past it - and only for a word the CPU wrote as 0. Both are GPU-written memory: the CPU's lines are dropped
-         * first, then read (as the status thread reads the marker, the fence and the timestamps); this thread flushed
-         * the UBO's lines after its own write, so the read comes from memory. */
-        if (s->rt_seq != 0 && s->rt_ubo == s->ubo && s->rt_build == s->build)
+        uint32_t gw = 0u;
+#if G6_HELIXSR_BYOF
+        if (helix)
         {
-            ps5vk_flush_cpu_cache((const void *)f4_marker(), 4);
-            if ((int32_t)(*f4_marker() - (uint32_t)s->rt_seq) >= 0)
+            const float px = reset ? jxu : hx_x, py = reset ? jyu : hx_y;
+            hx_byof_patch_ubo(u, s->hx_phase, jxu, jyu, px, py, reset);
+            s->rt_seq = 0;
+        }
+        else
+#endif
+        {
+            const float OW = (float)K.ow, OH = (float)K.oh, LW = (float)K.lw, LH = (float)K.lh;
+            const float sx = OW / LW, sy = OH / LH;
+            const float mk = (float)f4r_mvk_now() / 1000.0f; /* F4r P3: 1 unless the test asks (x 1.0f: the same bits) */
+            const float u16[16] = {1.0f / OW, 1.0f / OH, sx, sy, 1.0f / sx, 1.0f / sy, jxu, jyu,
+                                   (1.0f / LW) * mk, (1.0f / LH) * mk, OW, OH, LW, LH, 0.0f, 0.0f};
+            /* F4e: did the GPU raise the reset of the block that used this UBO before (f4_exp.comp writes word 18)?
+             * Only when that block has run to its end - the marker, written by the last packet of a block, is at it or
+             * past it - and only for a word the CPU wrote as 0. Both are GPU-written memory: the CPU's lines are dropped
+             * first, then read (as the status thread reads the marker, the fence and the timestamps); this thread flushed
+             * the UBO's lines after its own write, so the read comes from memory. */
+            if (s->rt_seq != 0 && s->rt_ubo == s->ubo && s->rt_build == s->build)
             {
-                ps5vk_flush_cpu_cache(u + 72, 4);
-                const uint32_t w18 = *(const volatile uint32_t *)(u + 72);
-                if (s->rt_w18 == 0u && w18 != 0u)
-                    g_f4c.gpu_resets++;
-                ps5vk_flush_cpu_cache(u + 88, 4);
-                ps5vk_flush_cpu_cache(u + 108, 4);
-                const uint32_t w27 = *(const volatile uint32_t *)(u + 108);
-                if (w27 & 0x80000000u) /* i6b: the exposure kernel wrote it (the CPU writes the mode alone) */
+                ps5vk_flush_cpu_cache((const void *)f4_marker(), 4);
+                if ((int32_t)(*f4_marker() - (uint32_t)s->rt_seq) >= 0)
                 {
-                    g_f4c.exp_frames++;
-                    g_f4c.exp_moving += (w27 >> 30) & 1u;
-                    g_f4c.exp_changed += (w27 >> 29) & 1u;
-                    float v[3];
-                    memcpy(&v[0], (const void *)(u + 88), 4); /* log2 of the exposure (word 22) */
-                    v[1] = f4_half14(w27 & 0x3fffu);         /* log2 of the geometric mean, smoothed */
-                    v[2] = f4_half14((w27 >> 14) & 0x3fffu); /* log2 of the arithmetic mean, smoothed */
-                    const uint32_t rq = __atomic_load_n(&g_f4_expw_req, __ATOMIC_ACQUIRE);
-                    if (g_f4_expw.seen != rq)
+                    ps5vk_flush_cpu_cache(u + 72, 4);
+                    const uint32_t w18 = *(const volatile uint32_t *)(u + 72);
+                    if (s->rt_w18 == 0u && w18 != 0u)
+                        g_f4c.gpu_resets++;
+                    ps5vk_flush_cpu_cache(u + 88, 4);
+                    ps5vk_flush_cpu_cache(u + 108, 4);
+                    const uint32_t w27 = *(const volatile uint32_t *)(u + 108);
+                    if (w27 & 0x80000000u) /* i6b: the exposure kernel wrote it (the CPU writes the mode alone) */
                     {
-                        g_f4_expw.seen = rq;
-                        g_f4_expw.n = 0u;
-                        for (int i = 0; i < 3; i++)
-                            g_f4_expw.s[i] = 0.0, g_f4_expw.mn[i] = 1e9f, g_f4_expw.mx[i] = -1e9f;
-                    }
-                    if (v[0] > -90.0f && v[0] < 90.0f)
-                    {
-                        g_f4_expw.n++;
-                        for (int i = 0; i < 3; i++)
+                        g_f4c.exp_frames++;
+                        g_f4c.exp_moving += (w27 >> 30) & 1u;
+                        g_f4c.exp_changed += (w27 >> 29) & 1u;
+                        float v[3];
+                        memcpy(&v[0], (const void *)(u + 88), 4); /* log2 of the exposure (word 22) */
+                        v[1] = f4_half14(w27 & 0x3fffu);         /* log2 of the geometric mean, smoothed */
+                        v[2] = f4_half14((w27 >> 14) & 0x3fffu); /* log2 of the arithmetic mean, smoothed */
+                        const uint32_t rq = __atomic_load_n(&g_f4_expw_req, __ATOMIC_ACQUIRE);
+                        if (g_f4_expw.seen != rq)
                         {
-                            g_f4_expw.s[i] += v[i];
-                            g_f4_expw.mn[i] = v[i] < g_f4_expw.mn[i] ? v[i] : g_f4_expw.mn[i];
-                            g_f4_expw.mx[i] = v[i] > g_f4_expw.mx[i] ? v[i] : g_f4_expw.mx[i];
+                            g_f4_expw.seen = rq;
+                            g_f4_expw.n = 0u;
+                            for (int i = 0; i < 3; i++)
+                                g_f4_expw.s[i] = 0.0, g_f4_expw.mn[i] = 1e9f, g_f4_expw.mx[i] = -1e9f;
+                        }
+                        if (v[0] > -90.0f && v[0] < 90.0f)
+                        {
+                            g_f4_expw.n++;
+                            for (int i = 0; i < 3; i++)
+                            {
+                                g_f4_expw.s[i] += v[i];
+                                g_f4_expw.mn[i] = v[i] < g_f4_expw.mn[i] ? v[i] : g_f4_expw.mn[i];
+                                g_f4_expw.mx[i] = v[i] > g_f4_expw.mx[i] ? v[i] : g_f4_expw.mx[i];
+                            }
                         }
                     }
                 }
             }
+            s->rt_seq = 0; /* until this block is in the game's stream */
+            memcpy(u, u16, 64);
+            const uint32_t ui[5] = {K.ow, K.oh, reset ? 1u : 0u, K.lw, K.lh};
+            memcpy(u + 64, ui, 20);
+            const float pe[2] = {1.0f, 1.0f};
+            memcpy(u + 84, pe, 8);
+            const float rs[2] = {0.0f, k_f4_sharp_s[f4_sharp_now()]};
+            memcpy(u + 92, rs, 8);
+            gw = f4_grade_word() | (__atomic_load_n(&g_f4_rcashdr_off, __ATOMIC_ACQUIRE) ? 0x40000000u : 0u) |
+                 (__atomic_load_n(&g_f4_rcasdark_off, __ATOMIC_ACQUIRE) ? 0x20000000u : 0u);
+            memcpy(u + 100, &gw, 4);
+            const int em = __atomic_load_n(&g_f4_expmode, __ATOMIC_ACQUIRE);
+            const uint32_t tail[2] = {s->build, (uint32_t)(em >= 0 && em <= 4 ? em : 0)};
+            memcpy(u + 104, tail, 8);
+            ps5vk_flush_cpu_cache(u, 112);
         }
-        s->rt_seq = 0; /* until this block is in the game's stream */
-        memcpy(u, u16, 64);
-        const uint32_t ui[5] = {K.ow, K.oh, reset ? 1u : 0u, K.lw, K.lh};
-        memcpy(u + 64, ui, 20);
-        const float pe[2] = {1.0f, 1.0f};
-        memcpy(u + 84, pe, 8);
-        /* F4l: byte 92 (rcas_enabled) stays 0 - the post kernel reads it and would store mu-law colour into the
-         * game's image; byte 96 (rcas_sharpness) = s of the level now, read by f4_rcas.comp only (0: it stores
-         * nothing, for a block built with RCAS just before the row went OFF) */
-        const float rs[2] = {0.0f, k_f4_sharp_s[f4_sharp_now()]};
-        memcpy(u + 92, rs, 8);
-        /* F4u: byte 100 (the chain's kernels declare it pad and never read it) = the colour grade's word, read by
-         * f4_rcas.comp only; 0 (Color OFF) is the 4 bytes F4l wrote here */
-        /* 2c: bit 30 (above the grade's bits, which f4_rcas.comp masks with 0x1fffff) = the diagnostic switch that
-         * turns the HDR highlight guard off; 2e: bit 29 the low-light guard */
-        const uint32_t gw = f4_grade_word() | (__atomic_load_n(&g_f4_rcashdr_off, __ATOMIC_ACQUIRE) ? 0x40000000u : 0u) |
-                            (__atomic_load_n(&g_f4_rcasdark_off, __ATOMIC_ACQUIRE) ? 0x20000000u : 0u);
-        memcpy(u + 100, &gw, 4);
-        /* word 26: the exposure state's tag; word 27: the exposure's mode (i6: 0 SMOOTH, 1 STEP, 2 SMOOTH F7C, 3 HOLD;
-         * i6b: 4 SMOOTH i6a; f4_exp.comp, which writes its status back into word 27; both are past what the chain's
-         * kernels read) */
-        const int em = __atomic_load_n(&g_f4_expmode, __ATOMIC_ACQUIRE);
-        const uint32_t tail[2] = {s->build, (uint32_t)(em >= 0 && em <= 4 ? em : 0)};
-        memcpy(u + 104, tail, 8);
-        ps5vk_flush_cpu_cache(u, 112);
         const uint32_t total = s->words + rst_n; /* 6.7: the user data put back rides behind the block */
         uint32_t *const p = sceAgcCbNop((void *)c, total);
         const int64_t delta = p ? (int64_t)(c->up - p) : -1;
@@ -1120,6 +1156,15 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
             if (__atomic_load_n(&g_f4_layout, __ATOMIC_ACQUIRE) == 0)
                 __atomic_store_n(&g_f4_layout, 1, __ATOMIC_RELEASE);
             g_f4_last_call = call;
+#if G6_HELIXSR_BYOF
+            if (helix)
+            {
+                hx_previous_seq = use;
+                hx_previous_build = s->build;
+                hx_x = jxu;
+                hx_y = jyu;
+            }
+#endif
             if (g_f4_jopen == 2)
                 g_f4_jpend.inserted = 1u;
             s->rt_seq = use;
@@ -1473,18 +1518,63 @@ static bool f4_image(uint32_t w, uint32_t h, VkFormat fmt, bool storage, bool sa
     g_f4.bytes += req.size;
     return true;
 }
+#if G6_HELIXSR_BYOF
+#include "helixsr_byof.inc"
+static void hx_byof_init_variants(void)
+{
+#if !G6_HELIXSR_BYOF_ONLY
+    for (int i = 0; i < F4_FSR4_NVAR; i++)
+        f4_var_tab[i] = f4_fsr4_var_tab[i];
+#endif
+    hx_byof_probe();
+    for (int i = 0; i < HX_BYOF_PAIRS; i++)
+    {
+        const HxByofPair &P = g_hx_pairs[i];
+        f4_variant &V = f4_var_tab[F4_FSR4_NVAR + i];
+        V = {};
+        V.name = P.name;
+        V.what = P.what;
+        V.family = 2;
+        V.ow = P.ow;
+        V.oh = P.oh;
+        V.lw = P.lw;
+        V.lh = P.lh;
+        V.scratch = P.present ? P.vram_bytes : 0u;
+        V.nk = (int)P.n_pipes;
+    }
+}
+#endif
 static bool f4_pipeline(int k, const char *name, const uint32_t *spv, uint32_t words, const f4_bind *b, uint32_t nb)
 {
-    VkDescriptorSetLayoutBinding lb[12] = {};
-    static const VkDescriptorType T[5] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                                          VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                                          VK_DESCRIPTOR_TYPE_SAMPLER};
-    for (uint32_t i = 0; i < nb && i < 12; i++)
+    VkDescriptorSetLayoutBinding lb[32] = {};
+#if G6_HELIXSR_BYOF
+    if (b == nullptr)
     {
-        lb[i].binding = b[i].n;
-        lb[i].descriptorType = T[b[i].kind];
-        lb[i].descriptorCount = 1;
-        lb[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        if (!hx_live.loaded || (uint32_t)k >= hx_live.view.hdr.n_pipes)
+            return false;
+        const HxBinPipe &hp = hx_live.view.pipes[k];
+        if (hp.layout_count > 32u)
+            return false;
+        nb = hp.layout_count;
+        for (uint32_t i = 0; i < nb; i++)
+        {
+            const HxBinLayout &l = hx_live.view.layouts[hp.layout_first + i];
+            lb[i] = {l.slot, VkDescriptorType(l.type), l.count, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+    }
+    else
+#endif
+    {
+        static const VkDescriptorType T[5] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                              VK_DESCRIPTOR_TYPE_SAMPLER};
+        for (uint32_t i = 0; i < nb && i < 12; i++)
+        {
+            lb[i].binding = b[i].n;
+            lb[i].descriptorType = T[b[i].kind];
+            lb[i].descriptorCount = 1;
+            lb[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
     }
     VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     lci.bindingCount = nb;
@@ -1619,11 +1709,19 @@ static VkDescriptorSet f4_set(int k, const f4_bind *b, uint32_t nb, uint32_t blo
 /* the sets of one chain: up to 12 shared + 3 per block (pre, head / post, the exposure) = 36 */
 static VkResult f4_dpool_make(void)
 {
+#if G6_HELIXSR_BYOF
+    VkDescriptorPoolSize ps[5] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2048},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512},
+                                  {VK_DESCRIPTOR_TYPE_SAMPLER, 256}};
+    VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dci.maxSets = 256;
+#else
     VkDescriptorPoolSize ps[5] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32},
                                   {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 96}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 128},
                                   {VK_DESCRIPTOR_TYPE_SAMPLER, 16}};
     VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dci.maxSets = 64;
+#endif
     dci.poolSizeCount = 5;
     dci.pPoolSizes = ps;
     g_f4.dpool = VK_NULL_HANDLE;
@@ -1680,6 +1778,19 @@ static void f4_base_step(void)
         F4L("  command pool, %u command buffers, descriptor pool, sampler, 4 raw views, exposure state: %s (%d)\n",
             F4_RING, ok ? "ok" : "FAILED", (int)r);
     }
+#if G6_HELIXSR_BYOF_ONLY
+    g_f4.rcas_ok = false;
+    g_f4.hist_ok = false;
+    if (!ok)
+    {
+        g_f4.base = -1;
+        g_f4.dead = true;
+        F4L("F4: the shared part could not be made - HelixSR BYOF is off for this session (GAME TAA shows)\n");
+        return;
+    }
+    if (++g_f4.base_step == 1)
+        g_f4.base = 1;
+#else
     else if (g_f4.base_step == 1)
         ok = f4_pipeline(F4_PIPE_EXP, "exp", f4_spv_exp, (uint32_t)(sizeof(f4_spv_exp) / 4u), k_f4_exp_b, 3);
     else if (g_f4.base_step == 2)
@@ -1705,6 +1816,7 @@ static void f4_base_step(void)
     }
     if (++g_f4.base_step == 4)
         g_f4.base = 1;
+#endif
 }
 
 /* the chain's own memory and pipelines back (no block of it is in the game's stream any more) */
@@ -1721,6 +1833,9 @@ static void f4_variant_destroy(void)
             F4L("F4: the descriptor pool could not be made again - FSR4 is off for this session\n");
         }
     }
+#if G6_HELIXSR_BYOF
+    hx_byof_release();
+#endif
     for (int k = 0; k < F4_KMAX; k++)
         f4_pipeline_destroy(k);
     for (int i = 0; i < 3; i++)
@@ -1781,127 +1896,166 @@ static bool f4_w_used(const f4_variant &V, int i)
 static void f4_build_step(void)
 {
     const f4_variant &V = f4_var_tab[g_f4.var];
-    if (g_f4.step == 0)
-        F4L("chain %s (%s, %s): building - %d kernels, one a step; GAME TAA shows meanwhile\n", V.name,
-            V.family ? "FSR4 FULL, the teacher" : "FSR4, the student", V.what, V.nk);
-    if (g_f4.step < V.nk)
+#if G6_HELIXSR_BYOF
+    if (V.family == 2)
     {
-        const f4_kern &K = V.k[g_f4.step];
-        if (!f4_pipeline(g_f4.step, K.name, K.spv, K.words, K.b, K.nb))
+        if (g_f4.step == 0)
         {
-            f4_variant_fail("a kernel did not compile");
-            return;
-        }
-        g_f4.step++;
-        return;
-    }
-    if (g_f4.step == V.nk)
-    {
-        /* F4n: a 4K chain after Frame gen gave its store: history + reprojected there, the rest in the reserved block,
-         * nothing outside the two */
-        const VmaPool fgp = V.oh == 2160u ? g_f4n_split_pool : VK_NULL_HANDLE;
-        const bool split = fgp != VK_NULL_HANDLE;
-        bool ok = f4_image(V.ow, V.oh, VK_FORMAT_R16G16B16A16_SFLOAT, true, true, &g_f4.vimg[0], &g_f4.vimg_a[0],
-                           &g_f4.vview[0], "history", fgp, split);
-        ok = ok && f4_image(V.ow, V.oh, VK_FORMAT_R16G16B16A16_SFLOAT, true, true, &g_f4.vimg[1], &g_f4.vimg_a[1],
-                            &g_f4.vview[1], "reprojected", fgp, split);
-        ok = ok && f4_image(V.ow, V.oh, VK_FORMAT_R8G8B8A8_UNORM, true, true, &g_f4.vimg[2], &g_f4.vimg_a[2],
-                            &g_f4.vview[2], "recurrent", VK_NULL_HANDLE, split);
-        void *m = nullptr;
-        ok = ok && f4_buffer(V.scratch, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.scratch, &g_f4.scratch_a, &m, "scratch",
-                             split);
-        if (ok)
-        {
-            memset(m, 0, V.scratch);
-            ps5vk_flush_cpu_cache(m, V.scratch);
-        }
-        for (int i = 0; i < F4_NW && ok; i++)
-        {
-            if (!f4_w_used(V, i))
-                continue; /* the other family's */
-            ok = f4_buffer(f4_w_tab[i].bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.wbuf[i], &g_f4.wbuf_a[i], &m,
-                           f4_w_tab[i].name, split);
-            if (ok)
+            F4L("chain %s (HELIXSR E BYOF, %s): loading external .hxbin bundle ...\n", V.name, V.what);
+            if (!hx_byof_load_file(V.lw, V.lh, V.ow, V.oh))
             {
-                memcpy(m, f4_w_tab[i].data, f4_w_tab[i].bytes);
-                ps5vk_flush_cpu_cache(m, f4_w_tab[i].bytes);
+                f4_variant_fail(hx_live.last_err);
+                return;
             }
         }
+        const int k = g_f4.step++;
+        if (k < (int)hx_live.view.hdr.n_pipes)
+        {
+            const HxBinPipe &p = hx_live.view.pipes[k];
+            const uint32_t *spv = reinterpret_cast<const uint32_t *>(hx_live.view.blob + p.spv_off);
+            if (!f4_pipeline(k, "HelixSR E", spv, p.spv_words, nullptr, 0))
+                f4_variant_fail("HelixSR pipeline");
+            return;
+        }
+        if (k == (int)hx_live.view.hdr.n_pipes)
+        {
+            if (!hx_byof_resources())
+                f4_variant_fail("HelixSR memory", true);
+            return;
+        }
+        const uint32_t offset = (uint32_t)(k - (int)hx_live.view.hdr.n_pipes - 1);
+        const uint32_t slot = (uint32_t)((hx_live.origin + offset) % F4_RING);
+        if (offset < F4_RING)
+        {
+            if (!hx_byof_descriptors(slot, (offset & 1u) ? 1u : 2u, hx_live.sets[slot]))
+                f4_variant_fail("HelixSR ring sets");
+            return;
+        }
+        if (!hx_byof_descriptors(slot, 0u, hx_live.initial))
+        {
+            f4_variant_fail("HelixSR first sets");
+            return;
+        }
+        hx_byof_free_file();
+        F4L("HelixSR E BYOF LIVE %ux%u -> %ux%u: %d pipelines, %.1f MiB VRAM, ring ready\n", V.lw, V.lh, V.ow, V.oh,
+            V.nk, (double)g_f4.bytes / 1048576.0);
+    }
+    else
+#endif
+    {
+        if (g_f4.step == 0)
+            F4L("chain %s (%s, %s): building - %d kernels, one a step; GAME TAA shows meanwhile\n", V.name,
+                V.family ? "FSR4 FULL, the teacher" : "FSR4, the student", V.what, V.nk);
+        if (g_f4.step < V.nk)
+        {
+            const f4_kern &K = V.k[g_f4.step];
+            if (!f4_pipeline(g_f4.step, K.name, K.spv, K.words, K.b, K.nb))
+            {
+                f4_variant_fail("a kernel did not compile");
+                return;
+            }
+            g_f4.step++;
+            return;
+        }
+        if (g_f4.step == V.nk)
+        {
+            const VmaPool fgp = V.oh == 2160u ? g_f4n_split_pool : VK_NULL_HANDLE;
+            const bool split = fgp != VK_NULL_HANDLE;
+            bool ok = f4_image(V.ow, V.oh, VK_FORMAT_R16G16B16A16_SFLOAT, true, true, &g_f4.vimg[0], &g_f4.vimg_a[0],
+                               &g_f4.vview[0], "history", fgp, split);
+            ok = ok && f4_image(V.ow, V.oh, VK_FORMAT_R16G16B16A16_SFLOAT, true, true, &g_f4.vimg[1], &g_f4.vimg_a[1],
+                                &g_f4.vview[1], "reprojected", fgp, split);
+            ok = ok && f4_image(V.ow, V.oh, VK_FORMAT_R8G8B8A8_UNORM, true, true, &g_f4.vimg[2], &g_f4.vimg_a[2],
+                                &g_f4.vview[2], "recurrent", VK_NULL_HANDLE, split);
+            void *m = nullptr;
+            ok = ok && f4_buffer(V.scratch, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.scratch, &g_f4.scratch_a, &m,
+                                 "scratch", split);
+            if (ok)
+            {
+                memset(m, 0, V.scratch);
+                ps5vk_flush_cpu_cache(m, V.scratch);
+            }
+            for (int i = 0; i < F4_NW && ok; i++)
+            {
+                if (!f4_w_used(V, i))
+                    continue;
+                ok = f4_buffer(f4_w_tab[i].bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.wbuf[i], &g_f4.wbuf_a[i],
+                               &m, f4_w_tab[i].name, split);
+                if (ok)
+                {
+                    memcpy(m, f4_w_tab[i].data, f4_w_tab[i].bytes);
+                    ps5vk_flush_cpu_cache(m, f4_w_tab[i].bytes);
+                }
+            }
+            for (uint32_t i = 0; i < F4_RING && ok; i++)
+            {
+                ok = f4_buffer(112, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               &g_f4.ubo[i], &g_f4.ubo_a[i], &g_f4.ubo_map[i], "ubo", split);
+                if (ok)
+                {
+                    memset(g_f4.ubo_map[i], 0, 112);
+                    ps5vk_flush_cpu_cache(g_f4.ubo_map[i], 112);
+                }
+            }
+            if (!ok)
+            {
+                f4_variant_fail("its memory could not be allocated", true);
+                return;
+            }
+            g_f4.step++;
+            return;
+        }
+        bool ok = true;
+        for (int k = 1; k < V.nk - 1 && ok; k++)
+            ok = (g_f4.set_mid[k] = f4_set(k, V.k[k].b, V.k[k].nb, 0)) != VK_NULL_HANDLE;
         for (uint32_t i = 0; i < F4_RING && ok; i++)
         {
-            ok = f4_buffer(112, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.ubo[i],
-                           &g_f4.ubo_a[i], &g_f4.ubo_map[i], "ubo", split);
-            if (ok)
+            g_f4.set_slot[i][0] = f4_set(0, V.k[0].b, V.k[0].nb, i);
+            g_f4.set_slot[i][1] = f4_set(V.nk - 1, V.k[V.nk - 1].b, V.k[V.nk - 1].nb, i);
+            VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai.descriptorPool = g_f4.dpool;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &g_f4.dsl[F4_PIPE_EXP];
+            VkDescriptorSet sb = VK_NULL_HANDLE;
+            if (vkAllocateDescriptorSets(g_f4.dev, &ai, &sb) == VK_SUCCESS)
             {
-                memset(g_f4.ubo_map[i], 0, 112);
-                ps5vk_flush_cpu_cache(g_f4.ubo_map[i], 112);
+                VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, g_f4.dview[2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                               {VK_NULL_HANDLE, g_f4.xview, VK_IMAGE_LAYOUT_GENERAL}};
+                VkDescriptorBufferInfo bi = {g_f4.ubo[i], 0, 112};
+                VkWriteDescriptorSet w[3] = {};
+                for (int j = 0; j < 3; j++)
+                {
+                    w[j].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w[j].dstSet = sb;
+                    w[j].dstBinding = (uint32_t)j;
+                    w[j].descriptorCount = 1;
+                    w[j].descriptorType = j == 0   ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                                          : j == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                   : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    if (j < 2)
+                        w[j].pImageInfo = &ii[j];
+                    else
+                        w[j].pBufferInfo = &bi;
+                }
+                vkUpdateDescriptorSets(g_f4.dev, 3, w, 0, nullptr);
             }
+            g_f4.set_slot[i][2] = sb;
+            ok = g_f4.set_slot[i][0] && g_f4.set_slot[i][1] && sb;
         }
+        for (uint32_t i = 0; i < F4_RING && ok && g_f4.rcas_ok; i++)
+            if ((g_f4.set_slot[i][3] = f4_set(F4_PIPE_RCAS, k_f4_rcas_b, 4, i)) == VK_NULL_HANDLE)
+            {
+                g_f4.rcas_ok = false;
+                F4L("F4l: the RCAS sets could not be made - Sharpness and Color do nothing this session, FSR4 runs\n");
+            }
+        g_f4.set_hist = ok && g_f4.hist_ok ? f4_set(F4_PIPE_HIST, k_f4_hist_b, 2, 0) : VK_NULL_HANDLE;
+        if (ok && g_f4.hist_ok && g_f4.set_hist == VK_NULL_HANDLE)
+            F4L("2b: the history's rescale set could not be made - this chain's history keeps its exposure\n");
         if (!ok)
         {
-            f4_variant_fail("its memory could not be allocated", true);
+            f4_variant_fail("a descriptor set could not be made");
             return;
         }
-        g_f4.step++;
-        return;
-    }
-    /* the sets; the history, the recurrent state and the exposure state start as whatever the memory held: the first
-     * block resets the chain (the render thread's reset on a gap, and f4_exp.comp's on a state without this
-     * build's tag), and a reset reads neither */
-    bool ok = true;
-    for (int k = 1; k < V.nk - 1 && ok; k++)
-        ok = (g_f4.set_mid[k] = f4_set(k, V.k[k].b, V.k[k].nb, 0)) != VK_NULL_HANDLE;
-    for (uint32_t i = 0; i < F4_RING && ok; i++)
-    {
-        g_f4.set_slot[i][0] = f4_set(0, V.k[0].b, V.k[0].nb, i);
-        g_f4.set_slot[i][1] = f4_set(V.nk - 1, V.k[V.nk - 1].b, V.k[V.nk - 1].nb, i);
-        /* the exposure (F4f, one kernel): the game's colour through its raw view (as the step-1 kernel's set read it
-         * up to F4e), the state, this block's UBO as a storage buffer (written directly) */
-        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = g_f4.dpool;
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &g_f4.dsl[F4_PIPE_EXP];
-        VkDescriptorSet sb = VK_NULL_HANDLE;
-        if (vkAllocateDescriptorSets(g_f4.dev, &ai, &sb) == VK_SUCCESS)
-        {
-            VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, g_f4.dview[2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                           {VK_NULL_HANDLE, g_f4.xview, VK_IMAGE_LAYOUT_GENERAL}};
-            VkDescriptorBufferInfo bi = {g_f4.ubo[i], 0, 112};
-            VkWriteDescriptorSet w[3] = {};
-            for (int j = 0; j < 3; j++)
-            {
-                w[j].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                w[j].dstSet = sb;
-                w[j].dstBinding = (uint32_t)j;
-                w[j].descriptorCount = 1;
-                w[j].descriptorType = j == 0   ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-                                      : j == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                                               : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                if (j < 2)
-                    w[j].pImageInfo = &ii[j];
-                else
-                    w[j].pBufferInfo = &bi;
-            }
-            vkUpdateDescriptorSets(g_f4.dev, 3, w, 0, nullptr);
-        }
-        g_f4.set_slot[i][2] = sb;
-        ok = g_f4.set_slot[i][0] && g_f4.set_slot[i][1] && sb;
-    }
-    /* F4l: RCAS's set per block (history, exposure, the game's output, this block's UBO); 8 more of the pool's 64 */
-    for (uint32_t i = 0; i < F4_RING && ok && g_f4.rcas_ok; i++)
-        if ((g_f4.set_slot[i][3] = f4_set(F4_PIPE_RCAS, k_f4_rcas_b, 4, i)) == VK_NULL_HANDLE)
-        {
-            g_f4.rcas_ok = false;
-            F4L("F4l: the RCAS sets could not be made - Sharpness and Color do nothing this session, FSR4 runs\n");
-        }
-    /* 2b: the history's rescale, one set for the chain (the pool was made again for it: no set of an older chain) */
-    g_f4.set_hist = ok && g_f4.hist_ok ? f4_set(F4_PIPE_HIST, k_f4_hist_b, 2, 0) : VK_NULL_HANDLE;
-    if (ok && g_f4.hist_ok && g_f4.set_hist == VK_NULL_HANDLE)
-        F4L("2b: the history's rescale set could not be made - this chain's history keeps its exposure\n");
-    if (!ok)
-    {
-        f4_variant_fail("a descriptor set could not be made");
-        return;
     }
     /* the render thread inserts nothing now (g_f4_live_var < 0, for a while): start the blocks where it stands */
     for (uint32_t i = 0; i < F4_RING; i++)
@@ -1978,43 +2132,50 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS)
         return false;
-    /* F4l: + the last dispatch (F4u: RCAS and / or the colour grade) while the Sharpness or the Color row is not OFF
-     * (a block with both OFF is F4k's, word for word) */
-    const bool rcas = g_f4.rcas_ok && (f4_sharp_now() != 0 || f4_color_now() != 0);
-    /* 2b: + the history's rescale right after the exposure (f4_hist.comp leaves at once while the exposure stands) */
-    const bool hist = g_f4.set_hist != VK_NULL_HANDLE && !__atomic_load_n(&g_f4_hist_off, __ATOMIC_ACQUIRE);
-    const int pre_n = hist ? 2 : 1; /* the dispatches in front of the chain's first kernel */
-    const int ndisp = V.nk + pre_n + (rcas ? 1 : 0); /* F4f: one exposure dispatch; every dispatch ends with its barrier */
-    for (int d = 0; d < ndisp; d++)
+    bool rcas = false;
+    int ndisp = 0;
+#if G6_HELIXSR_BYOF
+    if (V.family == 2)
     {
-        if (rcas && d == ndisp - 1)
+        ndisp = hx_byof_record_slot(cmd, seq, s);
+    }
+    else
+#endif
+    {
+        rcas = g_f4.rcas_ok && (f4_sharp_now() != 0 || f4_color_now() != 0);
+        const bool hist = g_f4.set_hist != VK_NULL_HANDLE && !__atomic_load_n(&g_f4_hist_off, __ATOMIC_ACQUIRE);
+        const int pre_n = hist ? 2 : 1;
+        ndisp = V.nk + pre_n + (rcas ? 1 : 0);
+        for (int d = 0; d < ndisp; d++)
         {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pipe[F4_PIPE_RCAS]);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pl[F4_PIPE_RCAS], 0, 1,
-                                    &g_f4.set_slot[i][3], 0, nullptr);
-            vkCmdDispatch(cmd, (K.ow + 7u) / 8u, (K.oh + 7u) / 8u, 1);
-            continue;
+            if (rcas && d == ndisp - 1)
+            {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pipe[F4_PIPE_RCAS]);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pl[F4_PIPE_RCAS], 0, 1,
+                                        &g_f4.set_slot[i][3], 0, nullptr);
+                vkCmdDispatch(cmd, (K.ow + 7u) / 8u, (K.oh + 7u) / 8u, 1);
+                continue;
+            }
+            if (hist && d == 1)
+            {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pipe[F4_PIPE_HIST]);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pl[F4_PIPE_HIST], 0, 1,
+                                        &g_f4.set_hist, 0, nullptr);
+                vkCmdDispatch(cmd, F4_HIST_GX, F4_HIST_GY, 1);
+                continue;
+            }
+            const int k = d == 0 ? F4_PIPE_EXP : d - pre_n;
+            const VkDescriptorSet set = d == 0          ? g_f4.set_slot[i][2]
+                                        : k == 0        ? g_f4.set_slot[i][0]
+                                        : k == V.nk - 1 ? g_f4.set_slot[i][1]
+                                                        : g_f4.set_mid[k];
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pipe[k]);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pl[k], 0, 1, &set, 0, nullptr);
+            if (d == 0)
+                vkCmdDispatch(cmd, 1, 1, 1);
+            else
+                vkCmdDispatch(cmd, V.k[k].gx, V.k[k].gy, 1);
         }
-        if (hist && d == 1)
-        {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pipe[F4_PIPE_HIST]);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pl[F4_PIPE_HIST], 0, 1, &g_f4.set_hist, 0,
-                                    nullptr);
-            vkCmdDispatch(cmd, F4_HIST_GX, F4_HIST_GY, 1);
-            continue;
-        }
-        /* the exposure first (the chain's pre and head read it), then the chain in order */
-        const int k = d == 0 ? F4_PIPE_EXP : d - pre_n;
-        const VkDescriptorSet set = d == 0          ? g_f4.set_slot[i][2]
-                                    : k == 0        ? g_f4.set_slot[i][0]
-                                    : k == V.nk - 1 ? g_f4.set_slot[i][1]
-                                                    : g_f4.set_mid[k];
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pipe[k]);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pl[k], 0, 1, &set, 0, nullptr);
-        if (d == 0)
-            vkCmdDispatch(cmd, 1, 1, 1); /* one workgroup: f4_exp.comp */
-        else
-            vkCmdDispatch(cmd, V.k[k].gx, V.k[k].gy, 1);
     }
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS)
         return false;
@@ -2208,6 +2369,10 @@ static bool f4_pair_reachable(uint32_t lh)
 }
 static const char *f4_pairs_text(int family, uint32_t out_h)
 {
+#if G6_HELIXSR_BYOF
+    if (family == 2)
+        return hx_byof_pairs_help();
+#endif
     static char text[2][2][96];
     static volatile int done[2][2] = {{0, 0}, {0, 0}};
     const int f = family ? 1 : 0, o = out_h == 2160u ? 1 : 0;
@@ -4156,24 +4321,33 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
          * largest of them + a margin (alignment between images and buffers, the UBOs, the 8x8 / exposure images),
          * if that is 400 MiB at the most; else the teacher pairs that do not fit are left out (their size pair then
          * shows GAME TAA under FSR4 FULL) and the block is the largest of the rest */
+#if G6_HELIXSR_BYOF
+        hx_byof_init_variants();
+#endif
         const uint64_t margin = 16ull << 20, cap = 400ull << 20;
         uint64_t one[F4_NVAR], need = 0, need_all = 0; /* F4j: need_all = the block with the 4K pairs kept too */
         uint64_t need_1440 = 0;                        /* F4m: the block with the 1440p-output pairs only */
 #if G6_FSR4_FG
-        /* F4q 2: Frame gen asked - the diet store beside FSR4 WITH its 4K pairs, if the kernel has both (decided here,
-         * before anything is reserved); else F4n's layout below (the 4K pairs left out, given back when 4K is picked) */
         uint64_t diet_take = 0;
         if (g_f4fg_asked)
         {
-            uint64_t all = 0, n1440 = 0; /* F5: n1440 = the block with the 1440p-output pairs only (need_1440 below) */
+            uint64_t all = 0, n1440 = 0;
             for (int v = 0; v < F4_NVAR; v++)
             {
                 const f4_variant &V = f4_var_tab[v];
+#if G6_HELIXSR_BYOF
+                uint64_t o = V.family == 2 ? (uint64_t)V.scratch
+                                           : ((uint64_t)V.ow * V.oh * (8u + 8u + 4u) + V.scratch);
+                if (V.family == 2 && o == 0u)
+                    continue;
+#else
                 uint64_t o = (uint64_t)V.ow * V.oh * (8u + 8u + 4u) + V.scratch;
+#endif
                 for (int i = 0; i < F4_NW; i++)
                     if (f4_w_used(V, i))
                         o += f4_w_tab[i].bytes + 0x10000u;
-                const bool over = V.family == 1 && ((o + margin + 0x1fffffull) & ~0x1fffffull) > cap;
+                const bool over = (V.family == 1 || V.family == 2) &&
+                                  ((o + margin + 0x1fffffull) & ~0x1fffffull) > cap;
                 if (!over && o > all)
                     all = o;
                 if (!over && V.oh != 2160u && o > n1440)
@@ -4184,38 +4358,45 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
                 n1440 = (n1440 + margin + 0x1fffffull) & ~0x1fffffull;
             g_f4q_diet = f4q_diet_decide(device, allocator, all, n1440, &diet_take);
         }
-        /* F5: the x3 layout is the diet store too, but FSR4 keeps its 1440p pairs only - the 4K pairs are left out as in
-         * F4n's layout (and come back the same way if Frame gen is then not built: f4n_after_fg (b)) */
-        const bool fg_holds_4k = g_f4fg_asked && (!g_f4q_diet || g_f5_x3 || g_f4o_lsfg); /* F4o: LSFG's layout too */
+        const bool fg_holds_4k = g_f4fg_asked && (!g_f4q_diet || g_f5_x3 || g_f4o_lsfg);
 #endif
         for (int v = 0; v < F4_NVAR; v++)
         {
             const f4_variant &V = f4_var_tab[v];
+#if G6_HELIXSR_BYOF
+            const bool hx_missing = V.family == 2 && !g_hx_pairs[v - F4_FSR4_NVAR].present;
+            one[v] = V.family == 2 ? (hx_missing ? 0ull : (uint64_t)V.scratch)
+                                   : ((uint64_t)V.ow * V.oh * (8u + 8u + 4u) + V.scratch);
+#else
+            const bool hx_missing = false;
             one[v] = (uint64_t)V.ow * V.oh * (8u + 8u + 4u) + V.scratch;
+#endif
             for (int i = 0; i < F4_NW; i++)
                 if (f4_w_used(V, i))
                     one[v] += f4_w_tab[i].bytes + 0x10000u;
-            const bool over = V.family == 1 && ((one[v] + margin + 0x1fffffull) & ~0x1fffffull) > cap;
+            const bool over = (V.family == 1 || V.family == 2) && !hx_missing &&
+                              ((one[v] + margin + 0x1fffffull) & ~0x1fffffull) > cap;
 #if G6_FSR4_FG
-            const bool fg_out = fg_holds_4k && V.oh == 2160u; /* F4i: Frame gen holds the 4K pairs' memory (not F4q's diet) */
+            const bool fg_out = !hx_missing && fg_holds_4k && V.oh == 2160u;
 #else
             const bool fg_out = false;
 #endif
-            g_f4.left_out[v] = over || fg_out;
-            g_f4n_fg_out[v] = fg_out && !over; /* F4n: Output 4K brings these back */
-            if (!over && V.oh == 2160u)
+            g_f4.left_out[v] = hx_missing || over || fg_out;
+            g_f4n_fg_out[v] = !hx_missing && fg_out && !over;
+            if (!hx_missing && !over && V.oh == 2160u)
             {
-                /* F4n: what a 4K chain keeps in FSR4's block once history + reprojected sit in the Frame gen store */
                 const uint64_t two = (uint64_t)V.ow * V.oh * 16u, rest = one[v] > two ? one[v] - two : 0;
                 g_f4n_rest = rest > g_f4n_rest ? rest : g_f4n_rest;
             }
-            F4L("  chain %-8s (%s, %s): %d kernels, needs %.1f MiB%s%s%s\n", V.name, V.family ? "FSR4 FULL" : "FSR4", V.what,
+            F4L("  chain %-8s (%s, %s): %d kernels, needs %.1f MiB%s%s%s\n", V.name,
+                V.family == 2 ? "HELIXSR E" : V.family ? "FSR4 FULL" : "FSR4", V.what,
                 V.nk, (double)one[v] / 1048576.0,
-                over     ? " - LEFT OUT: over the 400 MiB the reservation may take"
-                : fg_out ? (g_f5_x3      ? " - LEFT OUT while Frame gen x3 runs (F5): Output stays 1440P"
-                            : g_f4o_lsfg ? " - LEFT OUT: the Generator row is LSFG at launch (F4o): Output stays 1440P"
-                                         : " - LEFT OUT while Frame gen runs (F4i); Output 4K brings it back (F4n)")
-                         : "",
+                hx_missing ? " - MISSING .hxbin in " HX_BYOF_DIR
+                : over     ? " - LEFT OUT: over the 400 MiB the reservation may take"
+                : fg_out   ? (g_f5_x3      ? " - LEFT OUT while Frame gen x3 runs (F5): Output stays 1440P"
+                              : g_f4o_lsfg ? " - LEFT OUT: the Generator row is LSFG at launch (F4o): Output stays 1440P"
+                                           : " - LEFT OUT while Frame gen runs (F4i); Output 4K brings it back (F4n)")
+                           : "",
                 f4_untrained(V) ? " - outside the student's trained range (1.333x-2.0x)" : "",
                 V.family == 1 && V.oh > 2u * V.lh
                     ? (F4_TEACHER_ULTRA_4U ? " - 3.0x with FSR4's own Ultra Performance model (v07 i8 ultraperf)"
@@ -4317,7 +4498,13 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
 static void f4_poll(void)
 {
     const bool taa = sw_on(UL_FLAG_TAA);
+#if G6_HELIXSR_BYOF
+    __atomic_store_n(&g_f4_flag,
+                     !taa ? 0 : sw_on(HX_BYOF_FLAG) ? 3 : sw_on(F4_FLAG_FULL) ? 2 : sw_on(F4_FLAG) ? 1 : 0,
+                     __ATOMIC_RELEASE);
+#else
     __atomic_store_n(&g_f4_flag, !taa ? 0 : sw_on(F4_FLAG_FULL) ? 2 : sw_on(F4_FLAG) ? 1 : 0, __ATOMIC_RELEASE);
+#endif
     const int jm = sw_on(F4_FLAG_JIT_GAME) ? 1 : sw_on(F4_FLAG_JIT_X) ? 2 : sw_on(F4_FLAG_JIT_Y) ? 3 : 0;
     if (jm != g_f4_jitmode) /* F4e: the FSR4 jitter row changed - the jitter's phase once more (this thread and
                              * f4_build_step, both the worker, are the only writers of the request) */
@@ -4716,6 +4903,7 @@ static void *f4_status_thread(void *)
         const bool have = f4_pub_read(&K, &call, &t);
         const bool fsr4 = di != 0 && di * 2u >= dc;
         const int lv = __atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE);
+        const bool helix = lv >= 0 && lv < F4_NVAR && f4_var_tab[lv].family == 2;
         const bool full = lv >= 0 && lv < F4_NVAR && f4_var_tab[lv].family == 1;
         const unsigned c100 = (unsigned)(fps * 100.0 + 0.5);
         /* F4i: MOTION beside FSR4 - the generated frames a real frame now (the worker's count, held at 1), the output
@@ -4762,7 +4950,9 @@ static void *f4_status_thread(void *)
                                "rout=%ux%u%s dyn=%s\n",
                                (unsigned long long)++seq, gn != 0u ? 1u : 0u, eng, gn, c100,
                                c100 * (1u + gn), meas, hz, menu_hdr_now() ? 1u : 0u, menu_ups_state(),
-                               fsr4 ? (full ? "fsr4full" : "fsr4") : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "taa" : "off",
+                               fsr4 ? (helix ? "helixsr" : full ? "fsr4full" : "fsr4")
+                                    : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "taa"
+                                                                                  : "off",
                                have ? K.lw : 0u, have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u, rkeys, dyn);
         const int fd = open(F4_STATUS ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0777);
         if (fd >= 0)
@@ -4778,7 +4968,7 @@ static void *f4_status_thread(void *)
             bar.real_x100 = m ? (unsigned)((double)dmr * 100.0 / s + 0.5) : c100;
             bar.total_x100 = m ? (unsigned)((double)(dmr + dmg) * 100.0 / s + 0.5) : c100 * (1u + gn);
             bar.fg = gn != 0u;
-            bar.ups = fsr4 ? (full ? 3 : 2) : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? 1 : 0;
+            bar.ups = fsr4 ? (helix ? 4 : full ? 3 : 2) : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? 1 : 0;
             bar.ul = menu_ups_state();
             bar.rin_w = have ? K.lw : 0u, bar.rin_h = have ? K.lh : 0u;
             bar.rout_w = have ? K.ow : 0u, bar.rout_h = have ? K.oh : 0u;

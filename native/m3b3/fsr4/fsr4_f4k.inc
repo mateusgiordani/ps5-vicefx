@@ -123,11 +123,11 @@ static bool f4k_busy(void) { return g_f4k.st != F4K_IDLE; }
 
 static const char *f4k_ups_key(int u)
 {
-    return u == UPS_TAA ? "taa" : u == UPS_FSR4 ? "fsr4" : u == UPS_FSR4FULL ? "fsr4full" : "off";
+    return u == UPS_TAA ? "taa" : u == UPS_FSR4 ? "fsr4" : u == UPS_FSR4FULL ? "fsr4full" : u == UPS_HELIXSR ? "helixsr" : "off";
 }
 static const char *f4k_ups_label(int u)
 {
-    return u == UPS_TAA ? "GAME TAA" : u == UPS_FSR4 ? "FSR4-SOLIZ" : u == UPS_FSR4FULL ? "FSR4" : "OFF";
+    return u == UPS_TAA ? "GAME TAA" : u == UPS_FSR4 ? "FSR4-SOLIZ" : u == UPS_FSR4FULL ? "FSR4" : u == UPS_HELIXSR ? "HELIXSR E" : "OFF";
 }
 /* one raw line appended to the set's manifest (no time prefix: the PC parses key=value words) */
 static void f4k_mf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -242,8 +242,9 @@ static bool f4k_live(int pick, uint64_t dcalls, uint64_t dins)
         return st == 0 && __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) && dins == 0u && lv < 0 && dcalls > 0u;
     case UPS_FSR4:
     case UPS_FSR4FULL:
+    case UPS_HELIXSR:
     {
-        const int fam = pick == UPS_FSR4FULL ? 1 : 0;
+        const int fam = pick == UPS_HELIXSR ? 2 : pick == UPS_FSR4FULL ? 1 : 0;
         /* F4q: and the game's upscaler in its plain shape (in its Focus no block goes in: GAME TAA shows) */
         return st == 0 && lv >= 0 && lv < F4_NVAR && f4_var_tab[lv].family == fam && dcalls >= 10u &&
                dins * 10u >= dcalls * 9u && !f4q_shape_odd_now();
@@ -282,7 +283,7 @@ static bool f4k_render_ok(int pick)
     if (!menu_ups_sizes(sz) || sz[0] != g_f4k.want_w || sz[1] != g_f4k.want_h || sz[2] != g_f4k.out_w ||
         sz[3] != g_f4k.out_h)
         return false;
-    if (pick != UPS_FSR4 && pick != UPS_FSR4FULL)
+    if (pick != UPS_FSR4 && pick != UPS_FSR4FULL && pick != UPS_HELIXSR)
         return true;
     const int lv = __atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE);
     return lv >= 0 && lv < F4_NVAR && f4_var_tab[lv].lw == g_f4k.want_w && f4_var_tab[lv].lh == g_f4k.want_h;
@@ -596,7 +597,7 @@ static void f4k_next_step(void)
         }
         /* a chain for the pair running now (known only while a live pick runs: OFF at a post = render launch is
          * below the post chain FSR4 needs - the GAME TAA step before raises it); s8.83: for the step's render */
-        if (pick == UPS_FSR4 || pick == UPS_FSR4FULL)
+        if (pick == UPS_FSR4 || pick == UPS_FSR4FULL || pick == UPS_HELIXSR)
         {
             uint32_t sz[4];
             bool known = false;
@@ -609,7 +610,7 @@ static void f4k_next_step(void)
             }
             else if (MENU_UPS_LIVE(g_ival[IT_UPSCALER]))
                 known = menu_ups_sizes(sz);
-            if (known && !f4_has_pair(pick == UPS_FSR4FULL ? 1 : 0, sz[0], sz[1], sz[2], sz[3]))
+            if (known && !f4_has_pair(pick == UPS_HELIXSR ? 2 : pick == UPS_FSR4FULL ? 1 : 0, sz[0], sz[1], sz[2], sz[3]))
             {
                 F4L("F4k: step %d/%d %s: no chain for %ux%u -> %ux%u - skipped\n", g_f4k.step + 1, g_f4k.npicks,
                     f4k_ups_key(pick), sz[0], sz[1], sz[2], sz[3]);

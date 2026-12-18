@@ -1,5 +1,14 @@
 <p align="right"><b>English</b> · <a href="README.vi.md">Tiếng Việt</a> · <a href="docs/guide/user-guide.pdf">PDF guide</a></p>
 
+> **HelixSR BYOF fork (`mateusgiordani/ps5-vicefx`)** — adds **Bring-Your-Own-File (BYOF) HelixSR DLSS Model E**
+> upscaling on top of [windystrife/ps5-vicefx](https://github.com/windystrife/ps5-vicefx) (F8) and
+> [Swordpdf/ps5-mvfg](https://github.com/Swordpdf/ps5-mvfg) (GPL-3.0). **Zero proprietary weights, shaders, or DLLs**
+> are stored in this repository or embedded in the BYOF payload: users supply their own locally compiled `.hxbin`
+> model bundle (`HXPS5B01`) under `/data/helixsr/` on PS5 (just like `Lossless.dll` under `/data/ps5-lsfg/`).
+> See [`tools/helixsr-byof/README.md`](tools/helixsr-byof/README.md) for packing and build instructions, and
+> [helixsr-ps5-showcase](https://github.com/mateusgiordani/helixsr-ps5-showcase) for the PS5 demonstration video,
+> benchmarks, and full credits (including [HelixSR](https://github.com/lonewolf0622/HelixSR) by lonewolf0622).
+
 <p align="center">
   <img src="docs/readme/fsr4/banner.png" alt="ViceFX: FSR4 + frame generation for GTA VI on PS5. A neon sunset over the sea with palm trees, the ViceFX logo, 1080p to 1440p, 33 to 100 FPS; FSR4-SOLIZ LITE, FSR 4.1.2, FSR3 x2 / x3 / x4, Payload Manager" width="100%">
 </p>

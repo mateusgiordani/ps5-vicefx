@@ -564,7 +564,7 @@ static int g_out_pick = OUT_1440;   /* the Output picked (OUT_1440 / OUT_4K) */
 /* the Upscaler row: OFF / GAME TAA from /data/ps5-fg-upscaler-taa (upscale_live.inc puts its slot-10 hook in or
  * out); PSSR, when the game runs it (mvview.inc hooked its apply), is shown only */
 /* GAME TAA's machinery runs (the live render / output rows apply): GAME TAA itself, or FSR4 on top of it (F4) */
-#define MENU_UPS_LIVE(v) ((v) == UPS_TAA || (v) == UPS_FSR4 || (v) == UPS_FSR4FULL)
+#define MENU_UPS_LIVE(v) ((v) == UPS_TAA || (v) == UPS_FSR4 || (v) == UPS_FSR4FULL || (v) == UPS_HELIXSR)
 #if G6_FSR4_F4
 /* fsr4/fsr4_f4.inc (below in this file's unit): the chains there are, from its table */
 static bool f4_has_pair(int family, uint32_t lw, uint32_t lh, uint32_t ow, uint32_t oh);
@@ -704,8 +704,8 @@ static void menu_ups_helps(int ups, bool greyed, const char **ups_help, const ch
     {
 #if G6_FSR4_F4
         /* F4m: FSR4-SOLIZ / FSR4 at render = output run as native AA when the table has the pair */
-        const bool naa = (ups == UPS_FSR4 || ups == UPS_FSR4FULL) &&
-                         f4_has_pair(ups == UPS_FSR4FULL ? 1 : 0, sz[0], sz[1], sz[2], sz[3]);
+        const bool naa = (ups == UPS_FSR4 || ups == UPS_FSR4FULL || ups == UPS_HELIXSR) &&
+                         f4_has_pair(ups == UPS_HELIXSR ? 2 : ups == UPS_FSR4FULL ? 1 : 0, sz[0], sz[1], sz[2], sz[3]);
 #else
         const bool naa = false;
 #endif
@@ -735,11 +735,11 @@ static void menu_ups_helps(int ups, bool greyed, const char **ups_help, const ch
     else if (st == 2)
         l1 = MENU_UPS_LIVE(ups) ? "Applies at the game’s next reset, or a restart."
                                 : "OFF applies at the game’s next reset, or a restart.";
-    else if (ups == UPS_FSR4 || ups == UPS_FSR4FULL)
+    else if (ups == UPS_FSR4 || ups == UPS_FSR4FULL || ups == UPS_HELIXSR)
     {
         /* fsr4/fsr4_f4.inc's chains, from its table; any other pair shows GAME TAA's picture */
 #if G6_FSR4_F4
-        const int fam = ups == UPS_FSR4FULL ? 1 : 0;
+        const int fam = ups == UPS_HELIXSR ? 2 : ups == UPS_FSR4FULL ? 1 : 0;
         const bool pair = known && f4_has_pair(fam, sz[0], sz[1], sz[2], sz[3]);
         /* a pair without a chain: say so, and the pairs there are in place of the "Now:" line */
         if (pair || !known)
@@ -1464,10 +1464,16 @@ static void menu_read_values(void)
      * reset); otherwise the game's own 1440p */
     g_ival[IT_UPSCALER] = flag_on("upscaler-taa") ? UPS_TAA : UPS_OFF; /* OFF unless picked */
 #if G6_FSR4_F4
-    if (g_ival[IT_UPSCALER] == UPS_TAA && flag_on("upscaler-fsr4full")) /* F4c: the teacher (it wins over FSR4's) */
+    if (g_ival[IT_UPSCALER] == UPS_TAA && flag_on("upscaler-helixsr"))
+        g_ival[IT_UPSCALER] = UPS_HELIXSR;
+    else if (g_ival[IT_UPSCALER] == UPS_TAA && flag_on("upscaler-fsr4full")) /* F4c: the teacher (it wins over FSR4's) */
         g_ival[IT_UPSCALER] = UPS_FSR4FULL;
     else if (g_ival[IT_UPSCALER] == UPS_TAA && flag_on("upscaler-fsr4")) /* F4: FSR4 = GAME TAA's switch + its own */
         g_ival[IT_UPSCALER] = UPS_FSR4;
+#if G6_HELIXSR_BYOF_ONLY
+    if (g_ival[IT_UPSCALER] == UPS_FSR4 || g_ival[IT_UPSCALER] == UPS_FSR4FULL)
+        g_ival[IT_UPSCALER] = UPS_HELIXSR;
+#endif
     /* F4d: both negated unless a switch says otherwise; F4c's fsr4-jitflip is not read any more */
     g_ival[IT_F4JIT] = flag_on("fsr4-jit-game") ? 1 : flag_on("fsr4-jit-x") ? 2 : flag_on("fsr4-jit-y") ? 3 : 0;
     /* F4e: smooth unless a switch is there; i6: the first of step / f7c / hold, as f4_poll reads them */
@@ -1655,6 +1661,7 @@ static void menu_write_switches(void)
     {
         flag_set("upscaler-taa", MENU_UPS_LIVE(g_ival[IT_UPSCALER]));
 #if G6_FSR4_F4
+        flag_set("upscaler-helixsr", g_ival[IT_UPSCALER] == UPS_HELIXSR);
         flag_set("upscaler-fsr4", g_ival[IT_UPSCALER] == UPS_FSR4); /* fsr4/fsr4_f4.inc: live, no reset */
         flag_set("upscaler-fsr4full", g_ival[IT_UPSCALER] == UPS_FSR4FULL);
         flag_set("fsr4-jit-game", g_ival[IT_F4JIT] == 1); /* F4d test: read twice a second (f4_poll) */
@@ -1996,6 +2003,11 @@ static void menu_input(uint32_t b, uint64_t now)
         return;
     const int n = items[s].nvals, cur = g_ival[id];
     int next = cur < 0 || cur >= n ? (d > 0 ? 0 : n - 1) : (cur + n + d) % n; /* from OTHER / CUSTOM: an end */
+#if G6_HELIXSR_BYOF_ONLY
+    if (id == IT_UPSCALER)
+        while (next == UPS_FSR4 || next == UPS_FSR4FULL)
+            next = (next + n + d) % n;
+#endif
 #if G6_FSR4_F4
     if (id == IT_GEN) /* F4s step 4: no LSFG beside FSR4 - MOTION <-> FSR3; F4t: MOTION -> FSR3 -> LSFG when offered */
     {

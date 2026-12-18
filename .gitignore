@@ -76,3 +76,9 @@ native/m3b3/fsr4/fsr4_f1_data.h
 native/m3b3/fsr4/fsr4_f4_data.h
 /toolchain/module-build-f1.log
 /toolchain/module-build-f4.log
+# HelixSR BYOF: user-supplied model bundles and local captures must never be committed
+*.hxbin
+/artifacts/
+/toolchain/module-build-helixsr.log
+native/m3b3/fsr4/helixsr_data.h
+native/m3b3/fsr4/helixsr_f4_data.h
